@@ -242,6 +242,110 @@ def gs_posixpath_to_auth_url(p: PosixPath, **kwargs) -> str:
     return gs_posixpath_to_str(p).replace("gs://", "https://storage.cloud.google.com/")
 
 
+import operator
+from datetime import datetime, date, time, timezone
+from typing import Any, Callable, Optional
+
+_DATETIME_KEYS = {"datetime", "start_datetime", "end_datetime", "created", "updated"}
+
+_OPS: dict[str, Callable[[Any, Any], bool]] = {
+    "==": operator.eq, "eq": operator.eq,
+    "!=": operator.ne, "ne": operator.ne,
+    ">":  operator.gt, "gt": operator.gt,
+    ">=": operator.ge, "ge": operator.ge,
+    "<":  operator.lt, "lt": operator.lt,
+    "<=": operator.le, "le": operator.le,
+    "in":      lambda a, b: a in b,
+    "not in":  lambda a, b: a not in b,
+    "between": lambda a, b: b[0] <= a <= b[1],   # inclusive
+    "contains":   lambda a, b: b in a,
+    "startswith": lambda a, b: str(a).startswith(b),
+}
+_COLLECTION_OPS = {"in", "not in", "between"}
+
+
+def _to_dt(x) -> datetime:
+    if isinstance(x, str):
+        x = datetime.fromisoformat(x.replace("Z", "+00:00"))
+    elif isinstance(x, date) and not isinstance(x, datetime):
+        x = datetime.combine(x, time.min)
+    if x.tzinfo is None:  # naive -> assume UTC
+        x = x.replace(tzinfo=timezone.utc)
+    return x
+
+
+def _coerce(x, like, as_dt=False):
+    """Convert x (usually a string from STAC) to the type of `like`."""
+    if as_dt or isinstance(like, (datetime, date)):
+        return _to_dt(x)
+    if isinstance(like, bool):  # must come before int (bool is an int subclass)
+        return x.strip().lower() in ("true", "1", "yes") if isinstance(x, str) else bool(x)
+    if isinstance(like, (int, float)):
+        return float(x)
+    if isinstance(like, str):
+        return str(x)
+    return x
+
+
+def _normalize_property_filters(property_filters: Optional[dict]) -> list:
+    """
+    Accepted forms for each key:
+        {"qaqc_status": "pass"}                                   # bare value -> ==
+        {"Cloud_fraction": ("<", 0.5)}                            # single (op, value)
+        {"start_datetime": [(">=", d0), ("<", d1)]}               # several conditions (AND)
+        {"target_id": ("in", [41, 42])}
+        {"processor_version": (my_func, ref)}                     # callable(prop_value, ref) -> bool
+    Returns list of (key, op_name, op_func, ref).
+    """
+    conds = []
+    for key, spec in (property_filters or {}).items():
+        if isinstance(spec, list):
+            specs = spec
+        elif (
+            isinstance(spec, tuple) and len(spec) == 2
+            and (callable(spec[0]) or (isinstance(spec[0], str) and spec[0] in _OPS))
+        ):
+            specs = [spec]
+        else:
+            specs = [("==", spec)]
+
+        for op, ref in specs:
+            if callable(op):
+                conds.append((key, getattr(op, "__name__", "custom"), op, ref))
+            elif op in _OPS:
+                conds.append((key, op, _OPS[op], ref))
+            else:
+                raise ValueError(f"Unknown operator {op!r} for property {key!r}. "
+                                 f"Valid: {sorted(_OPS)} or a callable.")
+    return conds
+
+
+def _passes_property_filters(props: dict, conds: list) -> bool:
+    for key, op_name, op, ref in conds:
+        val = props.get(key)
+        if val is None:          # missing property -> item is excluded
+            return False
+        try:
+            if op_name in _OPS and not callable(op_name):  # built-in op: coerce types
+                as_dt = key in _DATETIME_KEYS
+                if op_name in _COLLECTION_OPS:
+                    like = next(iter(ref))
+                    ref_c = [_coerce(r, like, as_dt) for r in ref]
+                    val_c = _coerce(val, like, as_dt)
+                elif op_name in ("contains", "startswith"):
+                    ref_c, val_c = ref, val
+                else:
+                    ref_c, val_c = _coerce(ref, ref, as_dt), _coerce(val, ref, as_dt)
+                ok = op(val_c, ref_c)
+            else:                                           # custom callable: raw values
+                ok = op(val, ref)
+        except (ValueError, TypeError):
+            return False         # un-parsable value -> exclude
+        if not ok:
+            return False
+    return True
+
+
 def get_target_dict_from_stac(
     stac_catalog: Client,
     stac_collection: str,
@@ -251,6 +355,7 @@ def get_target_dict_from_stac(
     asset_key: Optional[str] = None,
     images: bool = False,
     min_version: Optional[str] = None,
+    property_filters: Optional[dict] = None,
     **kwargs,
 ) -> dict:
     """
@@ -264,9 +369,11 @@ def get_target_dict_from_stac(
         asset_key (Optional[str]): the stac asset name to use (defaults to the netcdf data file)
         images (bool): if True, change the default asset_dict
         min_version (Optional[str]): minimum version to include
+        property_filters (Optional[dict]): {property: value | (op, value) | [(op, value), ...]}; all conditions must hold
     Outputs:
         d (dict): dictionary of collections only retaining the highest processing ID for each collection
     """
+    conds = _normalize_property_filters(property_filters)
     items = [i for i in stac_catalog.search(collections=[stac_collection], limit=limit).items()]
 
     main_asset_dict = {
@@ -309,35 +416,45 @@ def get_target_dict_from_stac(
                 L2_pid_dict[c] = p
                 L2_flagged_fraction_dict[c] = flagged_fraction
 
-    d = {}
+    latest = {}   # (target_id, collection_id) -> (processing_id, item)
     for it in items:
         collection_name = it.collection_id
         t = int(it.properties["target_id"])
         c = it.properties["collection_id"]
         p = int(it.properties["processing_id"])
+
+        # version check
         v = it.properties.get("processor_version")
         if v is None:
             v = extract_version(it.assets[main_asset_dict[collection_name]].href)
         if min_version is not None and not is_version_higher(v, min_version):
             continue
+
+        # flagged fraction check
         if L2_flagged_fraction_dict.get(c, 1) > max_flagged_fraction:
             continue
+
         two_step_core = it.properties.get("two_step_core", False)
-        asset = Path(it.assets[asset_key if asset_key else asset_dict[collection_name]].href)
-        if t not in d:
-            d[t] = {}
-        if c not in d[t]:
-            d[t][c] = {}
-        if d[t][c] != {}:
-            old_p = list(d[t][c].keys())[0]
-            if p < old_p:
-                continue
-            elif old_p == p and not two_step_core:
-                continue
+
+        # keep the highest PID per (target, collection);
+        # on a tie, only replace if the new item is a two_step_core
+        cur = latest.get((t, c))
+        if cur is None:
+            latest[(t, c)] = (p, it)
+        else:
+            old_p = cur[0]
+            if p > old_p or (p == old_p and two_step_core):
+                latest[(t, c)] = (p, it)
+
+    d = {}
+    for (t, c), (p, it) in latest.items():
+        if not _passes_property_filters(it.properties, conds):
+            continue
+        asset = Path(it.assets[asset_key if asset_key else asset_dict[it.collection_id]].href)
         kwargs["target_id"] = t
         kwargs["collection_id"] = c
         kwargs["processing_id"] = p
-        d[t][c] = {p: func(asset, **kwargs)}
+        d.setdefault(t, {})[c] = {p: func(asset, **kwargs)}
 
     return d
 
