@@ -354,22 +354,23 @@ def heatmap_hist(
 
 
 def surface_type_flags(
-    l2: msat_collection, show: bool = True, title: str = ""
+    l2: msat_collection,
+    show: bool = True,
+    title: str = "",
+    min_dof_land: float = 0.7,
+    max_dof_land: float = 0.9,
+    min_dp: float = -50,
 ) -> dict[str, np.ndarray]:
     """
     Use a O2 L2 file to derive surface type flags
     """
-    alb = l2.pmesh_prep("refwvl", use_valid_xtrack=True).compute()
-    dp = l2.pmesh_prep("dp", use_valid_xtrack=True).compute()
-    agdof = l2.pmesh_prep("O2DG_ScaleFactor_DoFS", use_valid_xtrack=True).compute()
+    alb = l2.pmesh_prep("refwvl", use_valid_xtrack=True).compute().filled(np.nan)
+    dp = l2.pmesh_prep("dp", use_valid_xtrack=True).compute().filled(np.nan)
+    agdof = l2.pmesh_prep("O2DG_ScaleFactor_DoFS", use_valid_xtrack=True).compute().filled(np.nan)
 
-    minland = 0.6
-    maxland = 0.9
-    mindp = -20
-
-    missing = np.isnan(alb)
-    land = (agdof >= minland) & (agdof < maxland) & (dp > mindp)
-    water = agdof >= maxland
+    missing = np.isnan(alb) | np.isnan(dp)
+    land = (agdof >= min_dof_land) & (agdof < max_dof_land) & (dp > min_dp)
+    water = agdof >= max_dof_land
     rest = (~water) & (~land) & (~missing)
     if show:
         surfaces = np.zeros(rest.shape) * np.nan
@@ -389,11 +390,18 @@ def surface_type_flags(
         m = ax[1].pcolormesh(surfaces, cmap=cmap, norm=norm)
         cbar = plt.colorbar(m, ax=ax[1], ticks=[0, 1, 2])
         cbar.ax.set_yticklabels(
-            ["rest", rf"{minland}<=DOF<{maxland} & $\Delta$P>-{mindp}", f"DOF>={maxland}"]
+            [
+                "rest",
+                rf"{min_dof_land}<=DOF<{max_dof_land} & $\Delta$P>-{min_dp}",
+                f"DOF>={max_dof_land}",
+            ]
         )
         for cax in ax:
             cax.set_xlabel("across-track index")
             cax.set_ylabel("along-track index")
+            # invert axes so the along x across track view roughly matches intuitive cardinal directions
+            cax.invert_xaxis()
+            cax.invert_yaxis()
         if show:
             _show_figure(fig)
 
