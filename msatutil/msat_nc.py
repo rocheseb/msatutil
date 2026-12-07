@@ -4,10 +4,15 @@ import os
 from typing import Dict, List, Optional, Tuple, Union
 
 import dask.array as da
+from dask.utils import SerializableLock
+
 import netCDF4 as ncdf
 import numpy as np
 
 from msatutil.msat_dset import msat_dset, gs_file_exists
+
+
+NETCDF_LOCK = SerializableLock()
 
 
 class MSATError(Exception):
@@ -178,10 +183,13 @@ class msat_nc:
                     read_chunks = self.nc_dset[post].chunking()
                     if type(read_chunks) is str:
                         read_chunks = "auto"
-                    self.dp = (
-                        da.from_array(self.nc_dset[post], chunks=read_chunks)
-                        - da.from_array(self.nc_dset[prior], chunks=read_chunks)
-                    )[sp_slice]
+                    post_arr = da.from_array(
+                        self.nc_dset[post], chunks=read_chunks, lock=NETCDF_LOCK
+                    )
+                    prior_arr = da.from_array(
+                        self.nc_dset[prior], chunks=read_chunks, lock=NETCDF_LOCK
+                    )
+                    self.dp = (post_arr - prior_arr)[sp_slice]
 
     def get_var(
         self,
@@ -203,7 +211,7 @@ class msat_nc:
                 if type(read_chunks) is str:
                     read_chunks = "auto"
                 return (
-                    da.from_array(self.nc_dset[varpath], chunks=read_chunks)
+                    da.from_array(self.nc_dset[varpath], chunks=read_chunks, lock=NETCDF_LOCK)
                     .rechunk(chunks)
                     .astype(self.nc_dset[varpath].dtype)
                 )
@@ -349,7 +357,9 @@ class msat_nc:
                     if type(read_chunks) is str:
                         read_chunks = "auto"
                     return (
-                        da.from_array(start[var], chunks=read_chunks).rechunk(chunks).astype(float)
+                        da.from_array(start[var], chunks=read_chunks, lock=NETCDF_LOCK)
+                        .rechunk(chunks)
+                        .astype(float)
                     )
                 return start[var][tuple()].astype(float)
 
